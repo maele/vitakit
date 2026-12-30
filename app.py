@@ -1,6 +1,6 @@
 """VitaKit — an open-source CV studio.
 
-v0.2: full section set — experience, education, projects, certifications,
+Full section set — experience, education, projects, certifications,
 skills, tools, languages, industries, interests, references.
 Run:  python app.py
 """
@@ -13,7 +13,11 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 
+# The one place the version lives; the editor navbar shows it. Bump per release.
+__version__ = "0.2"
+
 app = Flask(__name__)
+app.jinja_env.globals["app_version"] = __version__
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"

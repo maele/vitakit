@@ -4,7 +4,7 @@ A free, privacy-friendly CV builder. Write on the left, watch the page update
 on the right, hit **PDF** and you're done. No accounts, no paywalls, no watermarks —
 your data stays on your machine (browser autosave + plain JSON files on the server).
 
-## Features (v0.2)
+## Features
 - Split editor with **live A4 preview** (debounced server-side rendering)
 - **All the sections that matter**: experience, industry experience, projects,
   education, certifications, skills, tools, languages, interests, **references**
