@@ -100,8 +100,14 @@
   .toolbar .t-hint { color: rgba(255,255,255,.4); font-size: 11px; padding: 0 8px 0 4px; }
 
   @media print {
-    body { background: #fff; padding: 0; }
-    .page { box-shadow: none; margin: 0; width: auto; min-height: 0; }
+    body, body.doc { background: #fff; padding: 0; }
+    /* Repeat the page padding on every printed page. @page keeps a zero margin
+       so browsers have no room to print the page address on the CV. */
+    .page { box-shadow: none; margin: 0; width: auto; min-height: 0;
+            -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+    /* Keep headings with their content, and at least two bullets together */
+    h2, .entry-head, ul.b li:first-child, ul.b li:nth-last-child(2) { break-after: avoid; }
+    .cv-head, .entry-head, ul.b li, .skills, .langs, .ref { break-inside: avoid; }
     .toolbar { display: none !important; }
   }
 </style>
