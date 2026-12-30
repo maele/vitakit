@@ -419,7 +419,7 @@ tailwind.config = {
 /* ============================================================
    VitaKit editor — vanilla JS, no build step
    ============================================================ */
-const INITIAL   = {{ cv|tojson }};
+let   INITIAL   = {{ cv|tojson }};
 const SERVER_ID = {{ cv_id|tojson }};
 const SAMPLE    = {{ sample|tojson }};
 const BLANK     = {{ blank|tojson }};
@@ -431,7 +431,7 @@ const $ = (id) => document.getElementById(id);
 const editor = $('editorPane');
 const frame  = $('previewFrame');
 
-let cvId = SERVER_ID;
+let cvId = SERVER_ID, cvKey = null;   // cvKey: secret that allows editing the saved CV
 let savedJSON = null;   // server copy that the current edits are based on
 let state, lastHTML = '', renderTimer, localTimer, renderToken = 0, pendingScroll = 0;
 
@@ -710,6 +710,11 @@ function persistLocal() {
 function scheduleLocal() { clearTimeout(localTimer); localTimer = setTimeout(persistLocal, 700); }
 window.addEventListener('pagehide', () => { if (localTimer) persistLocal(); });
 
+/* The edit key comes from the address (/e/<id>#<key>) and is remembered here. */
+const keyName = (id) => 'vitakit.key.v1.' + id;
+function readKey(id) { try { return id ? localStorage.getItem(keyName(id)) : null; } catch (e) { return null; } }
+function rememberKey(id, key) { cvKey = key; try { localStorage.setItem(keyName(id), key); } catch (e) {} }
+
 /* Older versions kept every draft in one slot, saved CVs included. */
 function migrateDraft() {
   const old = readDraft(null);
@@ -722,7 +727,7 @@ function migrateDraft() {
 }
 /* Import and Clear start a new CV, so stop pointing at the saved one. */
 function detachFromSaved() {
-  cvId = null; savedJSON = null;
+  cvId = null; cvKey = null; savedJSON = null;
   history.replaceState(null, '', '/');
   $('openLink').classList.add('hidden');
 }
@@ -731,21 +736,28 @@ function onStateChange() {
   document.title = (state.basics.name || 'Untitled CV') + ' · VitaKit';
 }
 async function saveToServer() {
+  if (!state) return;   // still loading
   setStatus('saving');
   const sent = snapshot(state), wasNew = !cvId;
   try {
     const res = await fetch('/api/save', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: cvId, cv: state }),
+      body: JSON.stringify({ id: cvId, key: cvKey, cv: state }),
     });
+    if (res.status === 403) {
+      setStatus('dirty');
+      toast('Not saved: this CV needs its private edit link. Your edits stay in this browser.', { ms: 10000 });
+      return;
+    }
     if (!res.ok) throw new Error();
     const j = await res.json();
-    cvId = j.id; savedJSON = sent;
+    const newLink = j.id !== cvId;
+    cvId = j.id; savedJSON = sent; rememberKey(j.id, j.key);
     history.replaceState(null, '', j.editUrl);
     const link = $('openLink'); link.href = j.url; link.classList.remove('hidden');
     persistLocal(); if (wasNew) removeDraft(null);
-    toast('Saved. Shareable link is ready.', {
-      label: 'Copy link',
+    toast(newLink ? 'Saved. This page’s address is your private edit link: bookmark it, don’t share it.' : 'Saved. Shareable link is ready.', {
+      label: 'Copy share link', ms: newLink ? 10000 : 0,
       fn: () => navigator.clipboard?.writeText(location.origin + j.url).then(() => toast('Link copied.')),
     });
   } catch (e) { setStatus('dirty'); toast('Could not save — is the Flask server running?'); }
@@ -786,7 +798,7 @@ let toastTimer;
 function toast(msg, action) {
   $('toastMsg').textContent = msg;
   const btn = $('toastAct');
-  if (action) { btn.textContent = action.label; btn.onclick = action.fn; btn.classList.remove('hidden'); }
+  if (action?.label) { btn.textContent = action.label; btn.onclick = action.fn; btn.classList.remove('hidden'); }
   else btn.classList.add('hidden');
   const t = $('toast');
   t.classList.remove('opacity-0', 'translate-y-3'); t.style.pointerEvents = '';
@@ -862,11 +874,35 @@ $('tabPreview').addEventListener('click', () => {
 });
 
 /* ---------- boot ---------- */
-(function init() {
+async function loadSaved() {
+  const key = location.hash.slice(1) || readKey(SERVER_ID);
+  const res = await fetch('/api/cv/' + SERVER_ID, { headers: { 'X-Edit-Key': key || '' } });
+  if (!res.ok) return res.status;
+  INITIAL = await res.json();
+  rememberKey(SERVER_ID, key);
+  history.replaceState(null, '', '/e/' + SERVER_ID + '#' + key);
+  return 200;
+}
+/* Opening another key for the same CV only changes the part after "#". */
+window.addEventListener('hashchange', () => location.reload());
+
+(async function init() {
   migrateDraft();
+  let problem = '';
+  if (SERVER_ID) {
+    document.body.inert = true;
+    let status = 0;
+    try { status = await loadSaved(); } catch (e) {}
+    document.body.inert = false;
+    if (status !== 200) {
+      cvId = null; INITIAL = SAMPLE;
+      problem = status === 403 ? 'To edit that CV, open its private edit link.' : 'Could not load that CV. Reload to try again.';
+      if (status === 403) history.replaceState(null, '', '/');
+    }
+  }
   let restored = false;
   state = sanitizeCV(INITIAL);
-  if (SERVER_ID) {
+  if (SERVER_ID && !problem) {
     savedJSON = snapshot(INITIAL);
     const draft = readDraft(SERVER_ID);
     if (draft && snapshot(draft.cv) !== savedJSON) {
@@ -881,10 +917,11 @@ $('tabPreview').addEventListener('click', () => {
     let last = null;
     try { last = localStorage.getItem(LAST_KEY); } catch (e) {}
     const draft = readDraft(null) || (last && readDraft(last));
-    if (draft) { state = sanitizeCV(draft.cv); cvId = draft.id || null; savedJSON = draft.saved || null; }
+    if (draft) { state = sanitizeCV(draft.cv); cvId = draft.id || null; cvKey = readKey(cvId); savedJSON = draft.saved || null; }
   }
   refreshAll();
   setStatus(cvId && snapshot(state) === savedJSON ? 'server' : 'local');
+  if (problem) toast(problem, { ms: 10000 });
   if (restored) toast('Unsaved edits restored.', { label: 'Use saved version', ms: 10000, fn: () => {
     state = sanitizeCV(INITIAL); refreshAll(); persistLocal(); toast('Saved version loaded.');
   } });

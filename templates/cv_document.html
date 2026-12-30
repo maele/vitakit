@@ -115,10 +115,16 @@
 <body{% if standalone %} class="doc"{% endif %}>
 {% if standalone and cv_id %}
 <div class="toolbar">
-  <a class="t-edit" href="{{ url_for('editor_existing', cv_id=cv_id) }}">← Edit</a>
+  <a class="t-edit" id="editLink" href="{{ url_for('editor_existing', cv_id=cv_id) }}" hidden>← Edit</a>
   <button class="t-print" onclick="window.print()">Print / Save as PDF</button>
   <span class="t-hint">Ctrl/⌘ P</span>
 </div>
+<script>
+  // Only a browser that holds this CV's edit key gets the Edit button.
+  try {
+    if (localStorage.getItem('vitakit.key.v1.' + {{ cv_id|tojson }})) document.getElementById('editLink').hidden = false;
+  } catch (e) {}
+</script>
 {% endif %}
 
 {% set b = cv.basics %}
