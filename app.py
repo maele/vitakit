@@ -6,16 +6,20 @@ Run:  python app.py
 """
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import re
+import secrets
 import uuid
 from pathlib import Path
 
+import click
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 
 # The one place the version lives; the editor navbar shows it.
 # Raise it with every change: feat -> 0.X.0, anything else -> 0.x.Y.
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 app = Flask(__name__)
 app.jinja_env.globals["app_version"] = __version__
@@ -220,22 +224,54 @@ def cv_path(cv_id: str) -> Path:
     return DATA_DIR / f"{cv_id}.json"
 
 
-def load_cv(cv_id: str | None) -> dict | None:
-    if not cv_id or not ID_RE.match(cv_id):
-        return None
-    path = cv_path(cv_id)
-    if not path.exists():
+def read_file(cv_id: str | None) -> dict | None:
+    """Return the stored JSON, including the secret edit_key. Never send it to a client."""
+    if not cv_id or not ID_RE.fullmatch(cv_id):
         return None
     try:
-        return normalize_cv(json.loads(path.read_text(encoding="utf-8")))
+        data = json.loads(cv_path(cv_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return data if isinstance(data, dict) else None
 
 
-def save_cv(cv_id: str, cv: dict) -> None:
-    cv_path(cv_id).write_text(
-        json.dumps(cv, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+def write_file(cv_id: str, data: dict) -> None:
+    # Write a temporary file first: an interrupted write must not lose the edit key.
+    tmp = DATA_DIR / f"{cv_id}.{uuid.uuid4().hex}.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, cv_path(cv_id))
+
+
+def load_cv(cv_id: str | None) -> dict | None:
+    data = read_file(cv_id)
+    # normalize_cv keeps known CV fields only, so it drops the edit key.
+    return None if data is None else normalize_cv(data)
+
+
+def save_cv(cv_id: str, cv: dict, edit_key: str) -> None:
+    write_file(cv_id, {**cv, "edit_key": edit_key})
+
+
+def new_edit_key() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def can_edit(data: dict | None, key: object) -> bool:
+    """CVs saved before edit keys existed stay locked until `flask edit-links` is run."""
+    stored = data.get("edit_key") if data else None
+    if not (isinstance(stored, str) and stored and isinstance(key, str)):
+        return False
+    return hmac.compare_digest(stored.encode(), key.encode("utf-8", "replace"))
+
+
+def public_cv(cv: dict) -> dict:
+    """Copy of a CV for the share page, without referees' contact details."""
+    return {**cv, "references": [{**r, "email": "", "phone": ""} for r in cv["references"]]}
+
+
+def no_store(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def request_json() -> dict:
@@ -277,10 +313,11 @@ def editor_new():
 
 @app.get("/e/<cv_id>")
 def editor_existing(cv_id: str):
-    cv = load_cv(cv_id)
-    if cv is None:
+    if load_cv(cv_id) is None:
         return redirect(url_for("editor_new"))
-    return render_template("index.html", cv=cv, cv_id=cv_id,
+    # Holds no CV data. The page loads it from /api/cv with the key after "#"
+    # in the address, which browsers never send to the server or its logs.
+    return render_template("index.html", cv=blank_cv(), cv_id=cv_id,
                            sample=SAMPLE_CV, blank=blank_cv())
 
 
@@ -289,7 +326,7 @@ def view(cv_id: str):
     cv = load_cv(cv_id)
     if cv is None:
         abort(404)
-    return render_template("cv_document.html", cv=cv, standalone=True, cv_id=cv_id)
+    return render_template("cv_document.html", cv=public_cv(cv), standalone=True, cv_id=cv_id)
 
 
 @app.post("/api/render")
@@ -303,28 +340,58 @@ def api_render():
 def api_save():
     data = request_json()
     cv = normalize_cv(data.get("cv"))
-    cv_id = data.get("id") if isinstance(data.get("id"), str) else None
-    if not cv_id or not ID_RE.match(cv_id):
-        cv_id = uuid.uuid4().hex[:12]
-    save_cv(cv_id, cv)
-    return jsonify({
+    cv_id, key = data.get("id"), data.get("key")
+    if isinstance(cv_id, str) and ID_RE.fullmatch(cv_id) and cv_path(cv_id).exists():
+        if not can_edit(read_file(cv_id), key):
+            abort(403)
+    else:
+        # The server always picks the id and key of a new CV.
+        cv_id, key = uuid.uuid4().hex[:12], new_edit_key()
+    save_cv(cv_id, cv, key)
+    return no_store(jsonify({
         "id": cv_id,
+        "key": key,
         "url": f"/c/{cv_id}",
-        "editUrl": f"/e/{cv_id}",
-    })
+        "editUrl": f"/e/{cv_id}#{key}",
+    }))
 
 
 @app.get("/api/cv/<cv_id>")
 def api_get(cv_id: str):
-    cv = load_cv(cv_id)
-    if cv is None:
+    data = read_file(cv_id)
+    if data is None:
         abort(404)
-    return jsonify(cv)
+    if not can_edit(data, request.headers.get("X-Edit-Key")):
+        abort(403)
+    return no_store(jsonify(normalize_cv(data)))
 
 
 @app.get("/healthz")
 def healthz():
     return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+@app.cli.command("edit-links")
+@click.argument("base_url", default="")
+def edit_links(base_url: str):
+    """Print the private edit link of every saved CV, adding missing keys.
+
+    BASE_URL is the address of your site, such as https://cv.example.com
+    """
+    for path in sorted(DATA_DIR.glob("*.json")):
+        cv_id, data = path.stem, read_file(path.stem)
+        if data is None:
+            click.echo(f"{path.name}: skipped, could not be read", err=True)
+            continue
+        if not (isinstance(data.get("edit_key"), str) and data["edit_key"]):
+            data["edit_key"] = new_edit_key()
+            write_file(cv_id, data)
+        name = normalize_cv(data)["basics"]["name"] or "Untitled"
+        click.echo(f"{name}: {base_url.rstrip('/')}/e/{cv_id}#{data['edit_key']}")
 
 
 if __name__ == "__main__":
