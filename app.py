@@ -13,8 +13,9 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 
-# The one place the version lives; the editor navbar shows it. Bump per release.
-__version__ = "0.2"
+# The one place the version lives; the editor navbar shows it.
+# Raise it with every change: feat -> 0.X.0, anything else -> 0.x.Y.
+__version__ = "0.4.0"
 
 app = Flask(__name__)
 app.jinja_env.globals["app_version"] = __version__
