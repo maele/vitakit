@@ -420,13 +420,16 @@ const INITIAL   = {{ cv|tojson }};
 const SERVER_ID = {{ cv_id|tojson }};
 const SAMPLE    = {{ sample|tojson }};
 const BLANK     = {{ blank|tojson }};
-const STORE_KEY = 'vitakit.draft.v1';
+const STORE_KEY = 'vitakit.draft.v1';        // draft that was never saved to the server
+const LAST_KEY  = 'vitakit.last.v1';         // id of the saved CV edited last
+const draftKey  = (id) => id ? STORE_KEY + '.' + id : STORE_KEY;
 
 const $ = (id) => document.getElementById(id);
 const editor = $('editorPane');
 const frame  = $('previewFrame');
 
 let cvId = SERVER_ID;
+let savedJSON = null;   // server copy that the current edits are based on
 let state, lastHTML = '', renderTimer, localTimer, renderToken = 0, pendingScroll = 0;
 
 /* ---------- sanitise (mirrors server normalize_cv) ---------- */
@@ -685,17 +688,48 @@ function setStatus(kind) {
   $('statusDot').className = 'h-2 w-2 rounded-full ' + dot;
   $('statusText').textContent = text;
 }
+const snapshot = (cv) => JSON.stringify(sanitizeCV(cv));
+function readDraft(id) {
+  try {
+    const d = JSON.parse(localStorage.getItem(draftKey(id)) || 'null');
+    return d && d.cv ? d : null;
+  } catch (e) { return null; }
+}
+function removeDraft(id) { try { localStorage.removeItem(draftKey(id)); } catch (e) {} }
 function persistLocal() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ id: cvId, cv: state })); } catch (e) {}
-  setStatus('local');
+  clearTimeout(localTimer); localTimer = null;
+  try {
+    localStorage.setItem(draftKey(cvId), JSON.stringify({ id: cvId, cv: state, saved: savedJSON }));
+    if (cvId) localStorage.setItem(LAST_KEY, cvId);
+  } catch (e) { setStatus('dirty'); return; }
+  setStatus(cvId && snapshot(state) === savedJSON ? 'server' : 'local');
 }
 function scheduleLocal() { clearTimeout(localTimer); localTimer = setTimeout(persistLocal, 700); }
+window.addEventListener('pagehide', () => { if (localTimer) persistLocal(); });
+
+/* Older versions kept every draft in one slot, saved CVs included. */
+function migrateDraft() {
+  const old = readDraft(null);
+  if (!old || !old.id) return;
+  try {
+    if (!localStorage.getItem(draftKey(old.id))) localStorage.setItem(draftKey(old.id), JSON.stringify(old));
+    localStorage.setItem(LAST_KEY, old.id);
+    localStorage.removeItem(STORE_KEY);
+  } catch (e) {}
+}
+/* Import and Clear start a new CV, so stop pointing at the saved one. */
+function detachFromSaved() {
+  cvId = null; savedJSON = null;
+  history.replaceState(null, '', '/');
+  $('openLink').classList.add('hidden');
+}
 function onStateChange() {
   updateScore(); setStatus('dirty'); scheduleLocal(); scheduleRender();
   document.title = (state.basics.name || 'Untitled CV') + ' · VitaKit';
 }
 async function saveToServer() {
   setStatus('saving');
+  const sent = snapshot(state), wasNew = !cvId;
   try {
     const res = await fetch('/api/save', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -703,10 +737,10 @@ async function saveToServer() {
     });
     if (!res.ok) throw new Error();
     const j = await res.json();
-    cvId = j.id;
+    cvId = j.id; savedJSON = sent;
     history.replaceState(null, '', j.editUrl);
     const link = $('openLink'); link.href = j.url; link.classList.remove('hidden');
-    persistLocal(); setStatus('server');
+    persistLocal(); if (wasNew) removeDraft(null);
     toast('Saved. Shareable link is ready.', {
       label: 'Copy link',
       fn: () => navigator.clipboard?.writeText(location.origin + j.url).then(() => toast('Link copied.')),
@@ -738,7 +772,7 @@ $('fileImport').addEventListener('change', (e) => {
   const file = e.target.files[0]; if (!file) return;
   const reader = new FileReader();
   reader.onload = () => {
-    try { state = sanitizeCV(JSON.parse(reader.result)); cvId = null; refreshAll(); onStateChange(); toast('JSON imported.'); }
+    try { state = sanitizeCV(JSON.parse(reader.result)); detachFromSaved(); refreshAll(); onStateChange(); toast('JSON imported.'); }
     catch (err) { toast('That file is not valid VitaKit JSON.'); }
   };
   reader.readAsText(file); e.target.value = '';
@@ -752,9 +786,11 @@ function toast(msg, action) {
   if (action) { btn.textContent = action.label; btn.onclick = action.fn; btn.classList.remove('hidden'); }
   else btn.classList.add('hidden');
   const t = $('toast');
-  t.classList.remove('opacity-0', 'translate-y-3');
+  t.classList.remove('opacity-0', 'translate-y-3'); t.style.pointerEvents = '';
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('opacity-0', 'translate-y-3'), 3800);
+  toastTimer = setTimeout(() => {
+    t.classList.add('opacity-0', 'translate-y-3'); t.style.pointerEvents = 'none';
+  }, action?.ms || 3800);
 }
 
 /* ---------- events ---------- */
@@ -788,7 +824,8 @@ editor.addEventListener('click', (e) => {
   if (act === 'sample') { state = sanitizeCV(SAMPLE); refreshAll(); onStateChange(); toast('Sample data loaded.'); return; }
   if (act === 'clear') {
     if (!confirm('Clear everything? This wipes the form and the local draft.')) return;
-    state = sanitizeCV(BLANK); cvId = null; refreshAll(); onStateChange();
+    removeDraft(cvId);
+    state = sanitizeCV(BLANK); detachFromSaved(); refreshAll(); onStateChange();
     return;
   }
 
@@ -823,12 +860,31 @@ $('tabPreview').addEventListener('click', () => {
 
 /* ---------- boot ---------- */
 (function init() {
-  let cached = null;
-  try { cached = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch (e) {}
-  if (!SERVER_ID && cached && cached.cv) { state = sanitizeCV(cached.cv); cvId = cached.id || null; }
-  else state = sanitizeCV(INITIAL);
+  migrateDraft();
+  let restored = false;
+  state = sanitizeCV(INITIAL);
+  if (SERVER_ID) {
+    savedJSON = snapshot(INITIAL);
+    const draft = readDraft(SERVER_ID);
+    if (draft && snapshot(draft.cv) !== savedJSON) {
+      // Unedited copies can just be dropped. If the server copy has changed
+      // since these edits were made, only the person can pick a version.
+      const edited = snapshot(draft.cv) !== draft.saved;
+      restored = edited && (draft.saved === savedJSON ||
+        confirm('This browser has unsaved edits, but the saved CV is different from the one they were based on.\n\nOK: restore the unsaved edits.\nCancel: discard them and use the saved CV.'));
+      if (restored) state = sanitizeCV(draft.cv); else removeDraft(SERVER_ID);
+    }
+  } else {
+    let last = null;
+    try { last = localStorage.getItem(LAST_KEY); } catch (e) {}
+    const draft = readDraft(null) || (last && readDraft(last));
+    if (draft) { state = sanitizeCV(draft.cv); cvId = draft.id || null; savedJSON = draft.saved || null; }
+  }
   refreshAll();
-  setStatus(cvId ? 'server' : 'local');
+  setStatus(cvId && snapshot(state) === savedJSON ? 'server' : 'local');
+  if (restored) toast('Unsaved edits restored.', { label: 'Use saved version', ms: 10000, fn: () => {
+    state = sanitizeCV(INITIAL); refreshAll(); persistLocal(); toast('Saved version loaded.');
+  } });
   if (cvId) { const l = $('openLink'); l.href = '/c/' + cvId; l.classList.remove('hidden'); }
 })();
 </script>
